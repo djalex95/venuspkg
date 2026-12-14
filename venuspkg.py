@@ -26,7 +26,9 @@ Rollback puts a backup back and runs setup install again. Backups are
 outside /data/<name>, so PackageManager never takes them for packages.
 
 Needs Python 3.8+ and the OpenSSH client (part of Windows 10/11). Login
-is by key only (BatchMode), never by password.
+by SSH key, or by password (--ask-password, or saved by the GUI in the
+Windows Credential Manager). The password reaches ssh only through
+SSH_ASKPASS (askpass.py) and the environment of the ssh process.
 
 Command line:
 
@@ -38,6 +40,7 @@ Command line:
     venuspkg.py install|uninstall|restart NAME
     venuspkg.py log      NAME [--lines N]
     venuspkg.py scan     [SUBNET]             find Venus devices
+    venuspkg.py --ask-password install-key    key login from now on
     venuspkg.py pack     DIR [-o FILE]        tar.gz for USB/PackageManager
 
 Global options: --host, --user, --key. Defaults come from venuspkg.json
@@ -61,7 +64,7 @@ import tarfile
 import time
 import urllib.request
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_FILE = os.path.join(HERE, "venuspkg.json")
@@ -237,9 +240,37 @@ def github_files(repo, ref):
 
 # --------------------------------------------------------------- ssh
 
+class AuthError(VenusError):
+    """The device refused the login (key not accepted, wrong password)."""
+
+
+ASKPASS_PY = os.path.join(HERE, "askpass.py")
+ASKPASS_CMD = os.path.join(HERE, "askpass.cmd")
+
+
+def _hidden_console():
+    """Windows: run ssh in a hidden console of its own. CREATE_NO_WINDOW
+    would make every console child of ssh (the askpass helper) open a
+    visible window."""
+    if os.name != "nt":
+        return {}
+    si = subprocess.STARTUPINFO()
+    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    si.wShowWindow = 0                      # SW_HIDE
+    return {"startupinfo": si, "creationflags": subprocess.CREATE_NEW_CONSOLE}
+
+
 class Device:
-    def __init__(self, host, user="root", key=None, timeout=8):
+    """SSH connection settings for one device.
+
+    Login by key (default) or by password. The password is handed to the
+    OpenSSH client through SSH_ASKPASS (askpass.py reads it from an
+    environment variable of the ssh process); it never appears on a
+    command line or in a file."""
+
+    def __init__(self, host, user="root", key=None, timeout=8, password=None):
         self.host, self.user, self.key, self.timeout = host, user, key, timeout
+        self.password = password
 
     def _ssh(self):
         win = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
@@ -247,21 +278,43 @@ class Device:
         return win if os.name == "nt" and os.path.exists(win) else (shutil.which("ssh") or "ssh")
 
     def _ssh_cmd(self, remote):
-        cmd = [self._ssh(), "-o", "BatchMode=yes",
+        cmd = [self._ssh(),
                "-o", "ConnectTimeout=%d" % self.timeout,
                "-o", "StrictHostKeyChecking=accept-new",
                "-o", "LogLevel=ERROR"]
-        if self.key:
-            cmd += ["-i", resolve(self.key), "-o", "IdentitiesOnly=yes"]
+        key = resolve(self.key) if self.key else ""
+        if key and os.path.exists(key):
+            cmd += ["-i", key, "-o", "IdentitiesOnly=yes"]
+        if self.password is None:
+            cmd += ["-o", "BatchMode=yes"]
+        else:
+            cmd += ["-o", "BatchMode=no", "-o", "NumberOfPasswordPrompts=1",
+                    "-o", "PreferredAuthentications=publickey,password,keyboard-interactive"]
         return cmd + ["%s@%s" % (self.user, self.host), remote]
+
+    def _env(self):
+        if self.password is None:
+            return None
+        env = dict(os.environ)
+        env.update({
+            "SSH_ASKPASS": ASKPASS_CMD if os.name == "nt" else ASKPASS_PY,
+            "SSH_ASKPASS_REQUIRE": "force",
+            "DISPLAY": env.get("DISPLAY", ":0"),
+            "VENUSPKG_PYTHON": _console_python(),
+            "VENUSPKG_SSH_PASSWORD": self.password,
+        })
+        return env
 
     def run(self, remote, stdin=None, check=True, timeout=300):
         """Run a remote command; returns (rc, output text)."""
-        p = subprocess.run(self._ssh_cmd(remote), input=stdin,
+        p = subprocess.run(self._ssh_cmd(remote), input=stdin, env=self._env(),
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                            stdin=None if stdin is not None else subprocess.DEVNULL,
-                           timeout=timeout, creationflags=_NO_WINDOW)
+                           timeout=timeout, **_hidden_console())
         out = p.stdout.decode("utf-8", "replace")
+        if p.returncode == 255 and "Permission denied" in out:
+            raise AuthError("login to %s@%s refused (%s)" % (
+                self.user, self.host, "password" if self.password is not None else "key"))
         if check and p.returncode != 0:
             raise VenusError("'%s' failed on %s (rc %d):\n%s"
                              % (remote[:60], self.host, p.returncode, out.strip()))
@@ -270,6 +323,155 @@ class Device:
     def script(self, text, check=True, timeout=300):
         """Run a POSIX sh script on the device (busybox sh)."""
         return self.run("sh -s", stdin=text.encode(), check=check, timeout=timeout)
+
+
+def _console_python():
+    """python.exe next to pythonw.exe: askpass must write to stdout."""
+    exe = sys.executable
+    if os.path.basename(exe).lower() == "pythonw.exe":
+        cand = os.path.join(os.path.dirname(exe), "python.exe")
+        if os.path.exists(cand):
+            return cand
+    return exe
+
+
+# --------------------------------------------------------------- SSH key
+
+def ensure_key(key_path, log=print):
+    """Create an ed25519 key pair without passphrase if key_path does not
+    exist. Returns the public key line."""
+    key_path = resolve(key_path)
+    if not os.path.exists(key_path):
+        os.makedirs(os.path.dirname(key_path), exist_ok=True)
+        keygen = shutil.which("ssh-keygen") or os.path.join(
+            os.environ.get("SystemRoot", r"C:\Windows"), "System32", "OpenSSH", "ssh-keygen.exe")
+        comment = "venuspkg@%s" % socket.gethostname()
+        p = subprocess.run([keygen, "-q", "-t", "ed25519", "-N", "", "-C", comment, "-f", key_path],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **_hidden_console())
+        if p.returncode != 0:
+            raise VenusError("ssh-keygen failed: %s" % p.stdout.decode(errors="replace"))
+        log("created key %s" % key_path)
+    with open(key_path + ".pub", encoding="utf-8") as f:
+        return f.read().strip()
+
+
+def install_key(dev, key_path, log=print):
+    """Put the public key into root's authorized_keys on the device
+    (/data/home/root/.ssh, survives Venus OS updates), using the current
+    login of dev (normally the password). Then check the key login."""
+    pub = ensure_key(key_path, log=log)
+    if not re.match(r"^ssh-[a-z0-9-]+ [A-Za-z0-9+/=]+( [^\n'\"\\]*)?$", pub):
+        raise VenusError("unexpected public key format in %s.pub" % key_path)
+    script = r"""
+set -e
+H=$(eval echo ~%(user)s)
+mkdir -p "$H/.ssh"; chmod 700 "$H/.ssh"
+F="$H/.ssh/authorized_keys"; touch "$F"; chmod 600 "$F"
+if grep -qxF '%(pub)s' "$F"; then echo "key already installed in $F"
+else echo '%(pub)s' >> "$F"; echo "key added to $F"; fi
+""" % {"user": dev.user, "pub": pub}
+    _, out = dev.script(script)
+    log(out.strip())
+    keydev = Device(dev.host, dev.user, key_path, dev.timeout)
+    keydev.run("true")
+    log("login with key %s works" % key_path)
+
+
+# --------------------------------------------------------------- stored passwords
+
+CRED_PREFIX = "venuspkg:"
+
+
+def password_store_available():
+    if os.name == "nt":
+        return True
+    try:
+        import keyring  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def load_password(user, host):
+    """Password saved for user@host, or None."""
+    target = "%s%s@%s" % (CRED_PREFIX, user, host)
+    if os.name == "nt":
+        return _wincred_read(target)
+    try:
+        import keyring
+        return keyring.get_password("venuspkg", "%s@%s" % (user, host))
+    except Exception:
+        return None
+
+
+def save_password(user, host, password):
+    target = "%s%s@%s" % (CRED_PREFIX, user, host)
+    if os.name == "nt":
+        _wincred_write(target, user, password)
+    else:
+        import keyring
+        keyring.set_password("venuspkg", "%s@%s" % (user, host), password)
+
+
+def delete_password(user, host):
+    target = "%s%s@%s" % (CRED_PREFIX, user, host)
+    if os.name == "nt":
+        _wincred_delete(target)
+    else:
+        try:
+            import keyring
+            keyring.delete_password("venuspkg", "%s@%s" % (user, host))
+        except Exception:
+            pass
+
+
+# Windows Credential Manager (generic credentials), through advapi32.
+# Visible and removable in "Credential Manager -> Windows Credentials".
+if os.name == "nt":
+    import ctypes
+    from ctypes import wintypes
+
+    class _CREDENTIAL(ctypes.Structure):
+        _fields_ = [("Flags", wintypes.DWORD), ("Type", wintypes.DWORD),
+                    ("TargetName", wintypes.LPWSTR), ("Comment", wintypes.LPWSTR),
+                    ("LastWritten", wintypes.FILETIME),
+                    ("CredentialBlobSize", wintypes.DWORD),
+                    ("CredentialBlob", ctypes.POINTER(ctypes.c_char)),
+                    ("Persist", wintypes.DWORD), ("AttributeCount", wintypes.DWORD),
+                    ("Attributes", ctypes.c_void_p), ("TargetAlias", wintypes.LPWSTR),
+                    ("UserName", wintypes.LPWSTR)]
+
+    _CRED_TYPE_GENERIC, _CRED_PERSIST_LOCAL_MACHINE = 1, 2
+    _advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+    _advapi.CredReadW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                                  ctypes.POINTER(ctypes.POINTER(_CREDENTIAL))]
+    _advapi.CredWriteW.argtypes = [ctypes.POINTER(_CREDENTIAL), wintypes.DWORD]
+    _advapi.CredDeleteW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD]
+    _advapi.CredFree.argtypes = [ctypes.c_void_p]
+
+    def _wincred_read(target):
+        p = ctypes.POINTER(_CREDENTIAL)()
+        if not _advapi.CredReadW(target, _CRED_TYPE_GENERIC, 0, ctypes.byref(p)):
+            return None
+        try:
+            c = p.contents
+            return ctypes.string_at(c.CredentialBlob, c.CredentialBlobSize).decode("utf-16-le")
+        finally:
+            _advapi.CredFree(p)
+
+    def _wincred_write(target, user, password):
+        blob = password.encode("utf-16-le")
+        c = _CREDENTIAL()
+        c.Type, c.Persist = _CRED_TYPE_GENERIC, _CRED_PERSIST_LOCAL_MACHINE
+        c.TargetName, c.UserName = target, user
+        c.CredentialBlobSize = len(blob)
+        c.CredentialBlob = ctypes.cast(ctypes.create_string_buffer(blob, len(blob)),
+                                       ctypes.POINTER(ctypes.c_char))
+        if not _advapi.CredWriteW(ctypes.byref(c), 0):
+            raise VenusError("could not save the password (error %d)" % ctypes.get_last_error())
+
+    def _wincred_delete(target):
+        _advapi.CredDeleteW(target, _CRED_TYPE_GENERIC, 0)
 
 
 def _q(s):
@@ -350,6 +552,8 @@ def identify(host, user, key):
         rc, out = Device(host, user, key, timeout=4).run(
             "head -n 1 /opt/victronenergy/version; cat /etc/venus/machine",
             check=False, timeout=15)
+    except AuthError:
+        return None
     except subprocess.TimeoutExpired:
         return None
     lines = out.split()
@@ -553,6 +757,8 @@ def main(argv=None):
     ap.add_argument("--host", default=cfg["host"])
     ap.add_argument("--user", default=cfg["user"])
     ap.add_argument("--key", default=cfg["key"])
+    ap.add_argument("--ask-password", action="store_true",
+                    help="log in with a password (asked for, not stored)")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("status")
     sub.add_parser("versions").add_argument("name")
@@ -566,11 +772,19 @@ def main(argv=None):
         sub.add_parser(c).add_argument("name")
     p = sub.add_parser("log"); p.add_argument("name"); p.add_argument("--lines", type=int, default=50)
     sub.add_parser("scan").add_argument("subnet", nargs="?")
+    sub.add_parser("install-key", help="put the --key public key on the device "
+                   "(created if missing); use with --ask-password")
     p = sub.add_parser("pack"); p.add_argument("folder"); p.add_argument("-o", "--out")
     a = ap.parse_args(argv)
 
     known = cfg.get("packages", {})
-    dev = Device(a.host, a.user, a.key)
+    password = None
+    if a.ask_password:
+        import getpass
+        password = getpass.getpass("Password for %s@%s: " % (a.user, a.host))
+    elif load_password(a.user, a.host) is not None:
+        password = load_password(a.user, a.host)
+    dev = Device(a.host, a.user, a.key, password=password)
     kw = {"keep_backups": cfg.get("keep_backups", 5)}
     try:
         if a.cmd == "status":
@@ -593,6 +807,8 @@ def main(argv=None):
             restart(dev, a.name)
         elif a.cmd == "log":
             print(service_log(dev, a.name, a.lines))
+        elif a.cmd == "install-key":
+            install_key(dev, a.key)
         elif a.cmd == "scan":
             for h in scan(a.subnet):
                 print("%-16s %s" % (h, identify(h, a.user, a.key) or "(ssh, not Venus or key refused)"))

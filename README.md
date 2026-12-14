@@ -22,9 +22,16 @@ entscheidet das `setup` des Pakets; die Pakete `dbus-n2k-dimmer` und
 
 * Python 3.8 oder neuer (mit Tkinter, ist beim Installer von python.org dabei)
 * OpenSSH-Client (bei Windows 10/11 dabei)
-* SSH-Schlüssel: der öffentliche Schlüssel muss auf dem GX in
-  `/data/home/root/.ssh/authorized_keys` stehen. Passwörter benutzt venuspkg
-  nicht.
+* Login per SSH-Schlüssel oder Passwort. Nimmt das Gerät den Schlüssel
+  nicht an, fragt die GUI nach dem Passwort. Es bleibt nur im Speicher,
+  außer man setzt den Haken „Remember“: dann liegt es in der Windows-
+  Anmeldeinformationsverwaltung (`venuspkg:root@<ip>`, dort auch löschbar,
+  oder in venuspkg unter „Settings...“). Auf dem GX muss dafür ein
+  root-Passwort gesetzt und „SSH on LAN“ an sein.
+* **„Install SSH key...“** legt bei Bedarf einen Schlüssel an
+  (ed25519, ohne Passphrase, Pfad aus „Settings...“) und trägt ihn per
+  Passwort-Login in `/data/home/root/.ssh/authorized_keys` ein. Danach geht
+  es ohne Passwort, auch nach Venus-Updates.
 
 ## Start
 
@@ -51,8 +58,20 @@ python venuspkg.py rollback dbus-n2k-dimmer
 python venuspkg.py restart dbus-n2k-dimmer
 python venuspkg.py log dbus-n2k-dimmer --lines 50
 python venuspkg.py scan
+python venuspkg.py --ask-password install-key        # Schlüssel aufs Gerät
+python venuspkg.py --ask-password status             # einmalig mit Passwort
 python venuspkg.py pack ..\dbus-n2k-dimmer           # tar.gz für USB-Stick
 ```
+
+## Tests
+
+```powershell
+python test_venuspkg.py
+```
+
+Offline, ohne Gerät. Unter Windows legt der Test kurz einen Dummy-Eintrag
+`venuspkg:test@venuspkg-selftest` in der Anmeldeinformationsverwaltung an und
+löscht ihn wieder.
 
 ## Ein Paket veröffentlichen
 

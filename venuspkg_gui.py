@@ -6,6 +6,11 @@ venuspkg GUI - install, update and roll back packages on Venus OS devices.
 
 Settings (devices, SSH key, packages) are kept in venuspkg.json next to
 this file. All work is done by venuspkg.py; this is only the front end.
+
+Login: by SSH key; if the device refuses the key, the GUI asks for the
+password. Passwords stay in memory, or, if you tick the box, in the
+Windows Credential Manager ("venuspkg:root@<host>"). "Install SSH key..."
+puts the key on the device so the password is not needed any more.
 """
 
 import os
@@ -35,6 +40,8 @@ class App(tk.Tk):
         self.busy = False
         self.status = None          # last device_status()
         self.github = {}            # name -> list of tags (or error text)
+        self.passwords = {}         # "user@host" -> password, this session only
+        self._last_dev = None
         self._build()
         self.after(100, self._poll)
         self.refresh()
@@ -53,7 +60,8 @@ class App(tk.Tk):
         self.host_box.bind("<<ComboboxSelected>>", lambda e: self.refresh())
         ttk.Button(top, text="Connect / refresh", command=self.refresh).pack(side="left")
         ttk.Button(top, text="Find devices...", command=self.find_devices).pack(side="left", padx=4)
-        ttk.Button(top, text="Settings...", command=self.settings).pack(side="left")
+        ttk.Button(top, text="Install SSH key...", command=self.install_key).pack(side="left")
+        ttk.Button(top, text="Settings...", command=self.settings).pack(side="left", padx=4)
         self.info = ttk.Label(top, text="", foreground="#555")
         self.info.pack(side="left", padx=12)
 
@@ -114,7 +122,12 @@ class App(tk.Tk):
         self.out.configure(state="disabled")
 
     def device(self):
-        return vp.Device(self.host.get().strip(), self.cfg["user"], self.cfg["key"])
+        host, user = self.host.get().strip(), self.cfg["user"]
+        pw = self.passwords.get("%s@%s" % (user, host))
+        if pw is None:
+            pw = vp.load_password(user, host)
+        self._last_dev = vp.Device(host, user, self.cfg["key"], password=pw)
+        return self._last_dev
 
     def selected(self, need=True):
         sel = self.tree.selection()
@@ -132,6 +145,7 @@ class App(tk.Tk):
         if self.busy:
             messagebox.showinfo("venuspkg", "Still busy, please wait.", parent=self)
             return
+        dev = self._last_dev
         self.busy = True
         for b in self.buttons:
             b.state(["disabled"])
@@ -142,6 +156,11 @@ class App(tk.Tk):
             try:
                 res = fn()
                 self.q.put(("done", (title, None, res, then)))
+            except vp.AuthError as e:
+                if dev is None:
+                    self.q.put(("done", (title, e, None, None)))
+                else:
+                    self.q.put(("auth", (title, e, fn, then, dev)))
             except Exception as e:      # report everything, keep the GUI alive
                 self.q.put(("done", (title, e, None, None)))
         threading.Thread(target=work, daemon=True).start()
@@ -152,6 +171,8 @@ class App(tk.Tk):
                 kind, data = self.q.get_nowait()
                 if kind == "log":
                     self._append(data)
+                elif kind == "auth":
+                    self._login_failed(*data)
                 elif kind == "done":
                     title, err, res, then = data
                     self.busy = False
@@ -167,6 +188,33 @@ class App(tk.Tk):
         except queue.Empty:
             pass
         self.after(100, self._poll)
+
+    def _unbusy(self):
+        self.busy = False
+        for b in self.buttons:
+            b.state(["!disabled"])
+
+    def _login_failed(self, title, err, fn, then, dev):
+        """Ask for the password and run the same action again. fn holds
+        a reference to dev, so setting dev.password is enough."""
+        self._unbusy()
+        self._append("%s" % err)
+        msg = ("Wrong password." if dev.password is not None else
+               "The device did not accept the SSH key.")
+        pw, remember = PasswordDialog(self, dev.user, dev.host, msg).result
+        if pw is None:
+            self.state_line.configure(text=title + ": login cancelled")
+            return
+        dev.password = pw
+        self.passwords["%s@%s" % (dev.user, dev.host)] = pw
+        if remember:
+            try:
+                vp.save_password(dev.user, dev.host, pw)
+                self._append("password saved in the Windows Credential Manager")
+            except Exception as e:
+                self._append("could not save the password: %s" % e)
+        self._last_dev = dev
+        self.run(title, fn, then)
 
     def remember_host(self):
         h = self.host.get().strip()
@@ -372,6 +420,24 @@ class App(tk.Tk):
             self._append("found: %s (in the device list now)" % ", ".join(found))
         self.run("Searching devices", work, done)
 
+    def install_key(self):
+        dev = self.device()
+        key = vp.resolve(self.cfg["key"])
+        what = ("The key %s is put into /data/home/root/.ssh/authorized_keys on %s "
+                % (key, dev.host)) + ("" if os.path.exists(key) else
+                                      "(it does not exist yet and is created first, without passphrase) ")
+        if not messagebox.askyesno("venuspkg", what + "so that later logins need no password.\n\n"
+                                   "Log in with the password for this?", parent=self):
+            return
+        if dev.password is None:
+            pw, remember = PasswordDialog(self, dev.user, dev.host, "", allow_remember=False).result
+            if pw is None:
+                return
+            dev.password = pw
+            self.passwords["%s@%s" % (dev.user, dev.host)] = pw
+        self.run("Installing SSH key on %s" % dev.host,
+                 lambda: vp.install_key(dev, self.cfg["key"], log=self.log))
+
     def settings(self):
         SettingsDialog(self)
 
@@ -486,6 +552,32 @@ class PackageDialog(Dialog):
         self.app.refresh()
 
 
+class PasswordDialog(Dialog):
+    def __init__(self, parent, user, host, message, allow_remember=True):
+        super().__init__(parent, "Login %s@%s" % (user, host))
+        self.result = (None, False)
+        if message:
+            ttk.Label(self.body, text=message, foreground="#b00020").pack(anchor="w")
+        ttk.Label(self.body, text="Password for %s@%s:" % (user, host)).pack(anchor="w", pady=(4, 0))
+        self.pw = tk.StringVar()
+        e = ttk.Entry(self.body, textvariable=self.pw, show="\u2022", width=36)
+        e.pack(fill="x", pady=4)
+        e.focus_set()
+        self.remember = tk.BooleanVar(value=False)
+        if allow_remember and vp.password_store_available():
+            ttk.Checkbutton(self.body, variable=self.remember,
+                            text="Remember (Windows Credential Manager)").pack(anchor="w")
+        ttk.Label(self.body, foreground="#555", text=(
+            "Venus OS: set the root password under Settings > General\n"
+            "(Access level 'Superuser'), SSH on LAN must be on.")).pack(anchor="w", pady=(6, 0))
+        self.buttons("Log in", self.ok)
+        self.modal()
+
+    def ok(self):
+        self.result = (self.pw.get(), self.remember.get())
+        self.destroy()
+
+
 class SettingsDialog(Dialog):
     def __init__(self, app):
         super().__init__(app, "Settings")
@@ -499,11 +591,21 @@ class SettingsDialog(Dialog):
             self.vars[key] = v
         ttk.Button(self.body, text="...", width=3, command=self.browse).grid(row=1, column=2)
         ttk.Label(self.body, foreground="#555", text=(
-            "Login is by key only. Put the public key on the device in\n"
-            "/data/home/root/.ssh/authorized_keys (survives Venus updates).")).grid(
+            "Login tries the key first; if the device refuses it, venuspkg asks for the\n"
+            "password. 'Install SSH key...' puts the key on the device (survives updates).")).grid(
             row=3, column=0, columnspan=3, sticky="w", pady=(6, 0))
+        host = app.host.get().strip()
+        ttk.Button(self.body, text="Forget saved password for %s" % (host or "this device"),
+                   command=lambda: self.forget(host)).grid(row=4, column=0, columnspan=2,
+                                                          sticky="w", pady=(8, 0))
         self.buttons("Save", self.ok)
         self.modal()
+
+    def forget(self, host):
+        user = self.app.cfg["user"]
+        vp.delete_password(user, host)
+        self.app.passwords.pop("%s@%s" % (user, host), None)
+        messagebox.showinfo("venuspkg", "Password for %s@%s forgotten." % (user, host), parent=self)
 
     def browse(self):
         f = filedialog.askopenfilename(parent=self, initialdir=os.path.expanduser("~/.ssh"))
